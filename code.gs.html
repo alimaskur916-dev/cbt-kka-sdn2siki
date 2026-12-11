@@ -1,0 +1,192 @@
+const SHEET_NAME = "Hasil_CBT_KKA";
+const HEADERS = [
+  "Waktu_Selesai",
+  "NISN",
+  "Nama_Siswa",
+  "No_Absen",
+  "Skor_Objektif",
+  "Skor_Essay",
+  "Nilai_Akhir",
+  "Essay_No35",
+  "Essay_No36",
+  "Essay_No37",
+  "Essay_No38",
+  "Essay_No39",
+  "Essay_No40",
+  "Skor_Per_Essay_JSON"
+];
+
+function getOrCreateSheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName(SHEET_NAME);
+
+  if (!sheet) {
+    sheet = ss.insertSheet(SHEET_NAME);
+  }
+
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(HEADERS);
+    sheet.getRange(1, 1, 1, HEADERS.length)
+      .setFontWeight("bold")
+      .setBackground("#1e3a8a")
+      .setFontColor("#ffffff");
+    sheet.setFrozenRows(1);
+    // Format kolom NISN (B) & Nilai Akhir (G) sebagai teks agar angka 0 di depan dan desimal tidak berubah
+    sheet.getRange("B:B").setNumberFormat("@");
+    sheet.getRange("G:G").setNumberFormat("@");
+  }
+
+  return sheet;
+}
+
+function safeParseJson(str) {
+  try {
+    return str ? JSON.parse(str) : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function readAllResults(sheet) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return [];
+
+  const rows = sheet.getRange(2, 1, lastRow - 1, HEADERS.length).getDisplayValues();
+  return rows
+    .filter(r => String(r[1]).trim() !== "")
+    .map(r => ({
+      Waktu_Selesai: r[0],
+      NISN: String(r[1]).replace(/^'/, "").trim(),
+      Nama_Siswa: r[2],
+      No_Absen: parseInt(r[3], 10) || 0,
+      Skor_Objektif: parseInt(r[4], 10) || 0,
+      Skor_Essay: parseInt(r[5], 10) || 0,
+      Nilai_Akhir: String(r[6]).replace(",", "."),
+      Essay_No35: r[7],
+      Essay_No36: r[8],
+      Essay_No37: r[9],
+      Essay_No38: r[10],
+      Essay_No39: r[11],
+      Essay_No40: r[12],
+      Skor_Per_Essay_JSON: safeParseJson(r[13])
+    }));
+}
+
+function findRowByNisn(sheet, nisn) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return -1;
+
+  const nisnList = sheet.getRange(2, 2, lastRow - 1, 1).getDisplayValues();
+  for (let i = 0; i < nisnList.length; i++) {
+    const val = String(nisnList[i][0]).replace(/^'/, "").trim();
+    if (val === nisn) return i + 2;
+  }
+  return -1;
+}
+
+function jsonResponse(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+// Menangani permintaan GET: ?action=list dan ?action=check&nisn=...
+function doGet(e) {
+  try {
+    const action = (e && e.parameter && e.parameter.action) ? e.parameter.action : "list";
+    const sheet = getOrCreateSheet();
+    const results = readAllResults(sheet);
+
+    if (action === "check") {
+      const nisn = String((e.parameter && e.parameter.nisn) || "").trim();
+      const found = results.find(r => r.NISN === nisn) || null;
+      return jsonResponse({
+        status: "ok",
+        alreadySubmitted: !!found,
+        record: found
+      });
+    }
+
+    return jsonResponse({
+      status: "ok",
+      results: results
+    });
+  } catch (err) {
+    return jsonResponse({ status: "error", message: err.message });
+  }
+}
+
+// Menangani permintaan POST: submit, update_essay, delete_result
+function doPost(e) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(15000);
+    const data = JSON.parse(e.postData.contents);
+    const action = data.action || "submit";
+    const nisn = String(data.NISN || "").replace(/^'/, "").trim();
+    const sheet = getOrCreateSheet();
+
+    if (!nisn) {
+      return jsonResponse({ status: "error", message: "NISN kosong." });
+    }
+
+    if (action === "submit") {
+      if (findRowByNisn(sheet, nisn) > 0) {
+        return jsonResponse({
+          status: "duplicate",
+          message: "Peserta dengan NISN ini sudah tercatat mengerjakan."
+        });
+      }
+
+      const newRow = sheet.getLastRow() + 1;
+      const rowValues = [
+        data.Waktu_Selesai || "",
+        nisn,
+        data.Nama_Siswa || "",
+        Number(data.No_Absen) || 0,
+        Number(data.Skor_Objektif) || 0,
+        Number(data.Skor_Essay) || 0,
+        String(data.Nilai_Akhir || "0.0"),
+        data.Essay_No35 || "",
+        data.Essay_No36 || "",
+        data.Essay_No37 || "",
+        data.Essay_No38 || "",
+        data.Essay_No39 || "",
+        data.Essay_No40 || "",
+        JSON.stringify(data.Skor_Per_Essay_JSON || {})
+      ];
+
+      sheet.getRange(newRow, 2).setNumberFormat("@");
+      sheet.getRange(newRow, 7).setNumberFormat("@");
+      sheet.getRange(newRow, 1, 1, HEADERS.length).setValues([rowValues]);
+
+      return jsonResponse({ status: "success" });
+    }
+
+    if (action === "update_essay") {
+      const rowIdx = findRowByNisn(sheet, nisn);
+      if (rowIdx < 0) {
+        return jsonResponse({ status: "error", message: "Data siswa tidak ditemukan." });
+      }
+      sheet.getRange(rowIdx, 6).setValue(Number(data.Skor_Essay) || 0);
+      sheet.getRange(rowIdx, 7).setNumberFormat("@").setValue(String(data.Nilai_Akhir || "0.0"));
+      sheet.getRange(rowIdx, 14).setValue(JSON.stringify(data.Skor_Per_Essay_JSON || {}));
+
+      return jsonResponse({ status: "success" });
+    }
+
+    if (action === "delete_result") {
+      const rowIdx = findRowByNisn(sheet, nisn);
+      if (rowIdx > 0) {
+        sheet.deleteRow(rowIdx);
+      }
+      return jsonResponse({ status: "success" });
+    }
+
+    return jsonResponse({ status: "error", message: "Action tidak dikenal." });
+  } catch (err) {
+    return jsonResponse({ status: "error", message: err.message });
+  } finally {
+    lock.releaseLock();
+  }
+}
